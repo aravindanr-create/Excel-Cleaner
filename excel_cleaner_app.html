@@ -1,0 +1,232 @@
+
+<style>
+  .drop-zone { border: 1.5px dashed var(--color-border-secondary); border-radius: var(--border-radius-lg); padding: 2.5rem 1.5rem; text-align: center; cursor: pointer; transition: background 0.15s; }
+  .drop-zone.dragover { background: var(--color-background-secondary); }
+  .file-chip { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--color-background-secondary); border: 0.5px solid var(--color-border-tertiary); border-radius: var(--border-radius-md); font-size: 13px; }
+  .file-chip .remove { cursor: pointer; color: var(--color-text-tertiary); font-size: 16px; line-height: 1; margin-left: auto; }
+  .file-chip .remove:hover { color: var(--color-text-danger); }
+  .log-line { font-size: 13px; padding: 3px 0; border-bottom: 0.5px solid var(--color-border-tertiary); display: flex; gap: 8px; }
+  .log-line:last-child { border-bottom: none; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 99px; font-weight: 500; white-space: nowrap; }
+  .badge-ok { background: var(--color-background-success); color: var(--color-text-success); }
+  .badge-err { background: var(--color-background-danger); color: var(--color-text-danger); }
+  .badge-skip { background: var(--color-background-warning); color: var(--color-text-warning); }
+  .stat { background: var(--color-background-secondary); border-radius: var(--border-radius-md); padding: 12px 16px; }
+  .stat-num { font-size: 24px; font-weight: 500; color: var(--color-text-primary); }
+  .stat-lbl { font-size: 12px; color: var(--color-text-secondary); margin-top: 2px; }
+  button:disabled { opacity: 0.4; cursor: not-allowed; }
+  #dlBtn { display: none; }
+</style>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<h2 class="sr-only">Excel file cleaner and consolidator</h2>
+
+<div style="padding: 1rem 0 2rem;">
+  <p style="font-size: 14px; color: var(--color-text-secondary); margin: 0 0 1.5rem;">Upload your daily vehicle Excel files — the app will unmerge cells, fill down values, clean dates, and combine everything into one file.</p>
+
+  <div class="drop-zone" id="dropZone" onclick="document.getElementById('fileInput').click()">
+    <i class="ti ti-file-spreadsheet" style="font-size:32px; color: var(--color-text-tertiary);" aria-hidden="true"></i>
+    <p style="margin: 8px 0 4px; font-weight: 500;">Drop Excel files here</p>
+    <p style="font-size: 13px; color: var(--color-text-secondary); margin: 0;">or click to browse — .xlsx files only</p>
+  </div>
+  <input type="file" id="fileInput" multiple accept=".xlsx" style="display:none">
+
+  <div id="fileList" style="display:flex; flex-wrap:wrap; gap:8px; margin-top:12px;"></div>
+
+  <div style="display:flex; gap:10px; margin-top:1.25rem; flex-wrap:wrap;">
+    <button id="processBtn" disabled onclick="processFiles()">
+      <i class="ti ti-table-import" aria-hidden="true"></i> Process & consolidate
+    </button>
+    <button id="dlBtn" onclick="downloadOutput()">
+      <i class="ti ti-download" aria-hidden="true"></i> Download consolidated_output.xlsx
+    </button>
+    <button onclick="clearAll()" style="color: var(--color-text-danger);">
+      <i class="ti ti-trash" aria-hidden="true"></i> Clear
+    </button>
+  </div>
+
+  <div id="stats" style="display:none; grid-template-columns: repeat(auto-fit, minmax(130px,1fr)); gap:10px; margin-top:1.5rem;"></div>
+
+  <div id="logBox" style="display:none; margin-top:1.25rem; border: 0.5px solid var(--color-border-tertiary); border-radius: var(--border-radius-md); padding: 12px 14px; max-height:220px; overflow-y:auto;"></div>
+</div>
+
+<script>
+const HEADERS = ['SUPPLIER_CODE','SUPPLIER_NAME','PART_NO','PART_DESCRIPTION','INVOICE QTY','INVOICE NO','INVOICE DATE','INVOICE_VAL','DR NUMBER','DR/ASN DATE','LRNO','PKG_NOS','TOTAL PKGS','WEIGHT','VEH NUMBER','DRIVER NAME','DRIVER PH'];
+const DOWNFILL_IDX = [10,11,12,14,15,16];
+const DATE_IDX = [6,9];
+
+let selectedFiles = [];
+let outputWB = null;
+
+const dropZone = document.getElementById('dropZone');
+const fileInput = document.getElementById('fileInput');
+const fileListEl = document.getElementById('fileList');
+const processBtn = document.getElementById('processBtn');
+const dlBtn = document.getElementById('dlBtn');
+
+dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('dragover'); });
+dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+dropZone.addEventListener('drop', e => { e.preventDefault(); dropZone.classList.remove('dragover'); addFiles(e.dataTransfer.files); });
+fileInput.addEventListener('change', e => addFiles(e.target.files));
+
+function addFiles(list) {
+  for (const f of list) {
+    if (f.name.endsWith('.xlsx') && !selectedFiles.find(x => x.name === f.name)) selectedFiles.push(f);
+  }
+  renderFileList();
+}
+
+function renderFileList() {
+  fileListEl.innerHTML = selectedFiles.map((f,i) =>
+    `<div class="file-chip"><i class="ti ti-file-spreadsheet" style="font-size:15px; color:var(--color-text-secondary)" aria-hidden="true"></i><span>${f.name}</span><span class="remove" onclick="removeFile(${i})">×</span></div>`
+  ).join('');
+  processBtn.disabled = selectedFiles.length === 0;
+  dlBtn.style.display = 'none';
+  outputWB = null;
+}
+
+function removeFile(i) { selectedFiles.splice(i,1); renderFileList(); }
+
+function clearAll() {
+  selectedFiles = []; outputWB = null;
+  renderFileList();
+  document.getElementById('logBox').style.display = 'none';
+  document.getElementById('stats').style.display = 'none';
+  fileInput.value = '';
+}
+
+function extractVehicle(filename) {
+  let base = filename.replace(/\.xlsx$/i,'').replace(/^\d+_/,'');
+  const parts = base.split('_');
+  return parts.length >= 2 ? `${parts[0]} ${parts[1]}` : base;
+}
+
+function normaliseDate(val) {
+  if (val == null || val === '') return val;
+  if (val instanceof Date) {
+    const d = String(val.getDate()).padStart(2,'0');
+    const m = String(val.getMonth()+1).padStart(2,'0');
+    return `${d}-${m}-${val.getFullYear()}`;
+  }
+  if (typeof val === 'string') {
+    const s = val.trim();
+    const m1 = s.match(/^(\d{1,2})[./](\d{1,2})[./](\d{4})$/);
+    if (m1) return `${m1[1].padStart(2,'0')}-${m1[2].padStart(2,'0')}-${m1[3]}`;
+    const m2 = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m2) return `${m2[3]}-${m2[2]}-${m2[1]}`;
+  }
+  return val;
+}
+
+function cleanSheetRows(rawRows, filename) {
+  if (!rawRows || rawRows.length < 2) return [];
+  const dataRows = rawRows.slice(1);
+  const result = [];
+  for (const row of dataRows) {
+    if (!row || row.every(c => c == null || c === '')) continue;
+    const clean = row.map((v,i) => {
+      if (typeof v === 'string') v = v.replace(/\xa0/g,'').replace(/\n/g,' ').trim();
+      if (DATE_IDX.includes(i)) v = normaliseDate(v);
+      return v ?? null;
+    });
+    result.push(clean);
+  }
+  for (const idx of DOWNFILL_IDX) {
+    let last = null;
+    for (const row of result) {
+      if (row[idx] != null && row[idx] !== '') last = row[idx];
+      else if (last != null) row[idx] = last;
+    }
+  }
+  const vehicle = extractVehicle(filename);
+  return result.map(r => [vehicle, ...r]);
+}
+
+async function readXlsx(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = e => {
+      try {
+        const data = new Uint8Array(e.target.result);
+        const wb = XLSX.read(data, { type: 'array', cellDates: true });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: null, raw: false, dateNF: 'dd-mm-yyyy' });
+        resolve(rows);
+      } catch(err) { reject(err); }
+    };
+    reader.onerror = reject;
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+async function processFiles() {
+  processBtn.disabled = true;
+  dlBtn.style.display = 'none';
+  outputWB = null;
+
+  const logBox = document.getElementById('logBox');
+  logBox.innerHTML = '';
+  logBox.style.display = 'block';
+
+  const statsEl = document.getElementById('stats');
+  statsEl.style.display = 'none';
+
+  let allRows = [];
+  let ok = 0, skipped = 0, errors = 0;
+
+  for (const file of selectedFiles) {
+    try {
+      const rawRows = await readXlsx(file);
+      const cleaned = cleanSheetRows(rawRows, file.name);
+      if (cleaned.length > 0) {
+        allRows = allRows.concat(cleaned);
+        ok++;
+        addLog(logBox, file.name, `${cleaned.length} rows`, 'ok');
+      } else {
+        skipped++;
+        addLog(logBox, file.name, 'empty / skipped', 'skip');
+      }
+    } catch(e) {
+      errors++;
+      addLog(logBox, file.name, 'error: ' + e.message, 'err');
+    }
+  }
+
+  if (allRows.length > 0) {
+    const finalHeaders = ['SOURCE_FILE', ...HEADERS];
+    const wsData = [finalHeaders, ...allRows];
+    const ws = XLSX.utils.aoa_to_sheet(wsData);
+    const colWidths = finalHeaders.map((h,i) => {
+      const maxLen = Math.max(h.length, ...allRows.map(r => String(r[i]||'').length));
+      return { wch: Math.min(maxLen + 2, 40) };
+    });
+    ws['!cols'] = colWidths;
+    outputWB = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(outputWB, ws, 'CONSOLIDATED');
+
+    statsEl.innerHTML = `
+      <div class="stat"><div class="stat-num">${selectedFiles.length}</div><div class="stat-lbl">Files processed</div></div>
+      <div class="stat"><div class="stat-num">${allRows.length}</div><div class="stat-lbl">Total rows</div></div>
+      <div class="stat"><div class="stat-num">${ok}</div><div class="stat-lbl">Successful</div></div>
+      <div class="stat"><div class="stat-num">${errors + skipped}</div><div class="stat-lbl">Skipped / errors</div></div>
+    `;
+    statsEl.style.display = 'grid';
+    dlBtn.style.display = 'inline-flex';
+  }
+
+  processBtn.disabled = false;
+}
+
+function addLog(box, fname, msg, type) {
+  const short = fname.replace(/^\d+_/,'').replace(/__+/g,' ').replace(/_/g,' ').replace(/\.xlsx$/i,'');
+  const badgeClass = type === 'ok' ? 'badge-ok' : type === 'err' ? 'badge-err' : 'badge-skip';
+  const icon = type === 'ok' ? 'ti-check' : type === 'err' ? 'ti-x' : 'ti-alert-triangle';
+  box.innerHTML += `<div class="log-line"><i class="ti ${icon}" style="font-size:14px; margin-top:2px; flex-shrink:0" aria-hidden="true"></i><span style="flex:1; color:var(--color-text-primary)">${short}</span><span class="badge ${badgeClass}">${msg}</span></div>`;
+}
+
+function downloadOutput() {
+  if (!outputWB) return;
+  XLSX.writeFile(outputWB, 'consolidated_output.xlsx');
+}
+</script>
